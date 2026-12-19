@@ -10,7 +10,43 @@ Python 3.10+:
 python -m pip install .
 ```
 
-Or with Nix:
+With Nix flakes, from this directory:
+
+```sh
+nix build path:.
+./result/bin/pxkcd --help
+nix profile install path:$PWD
+```
+
+For a declarative NixOS installation, add this repository as a flake input in
+your system's `flake.nix` (replace the path with the actual absolute path):
+
+```nix
+inputs.pxkcd.url = "path:/home/your-user/Developer/xkcd-printer";
+```
+
+Then add the package in the NixOS module used by your system flake. For
+example, if your `outputs` function binds `inputs` and defines the system:
+
+```nix
+outputs = inputs@{ nixpkgs, ... }: {
+  nixosConfigurations.your-host = nixpkgs.lib.nixosSystem {
+    modules = [
+      ./configuration.nix
+      ({ pkgs, ... }: {
+        environment.systemPackages = [
+          inputs.pxkcd.packages.${pkgs.stdenv.hostPlatform.system}.default
+        ];
+      })
+    ];
+  };
+};
+```
+
+Rebuild with `sudo nixos-rebuild switch --flake /path/to/system-flake#your-host`.
+If the source is moved or shared via Git, change the input URL accordingly.
+
+Without flakes, the existing Nix expression also works:
 
 ```sh
 nix-build
@@ -49,6 +85,38 @@ physical printer are not coordinated.
 
 ## Automatically print new comics
 
+### NixOS service
+
+After adding the flake input as shown above, import the module and enable it in
+your system flake's `modules` list:
+
+```nix
+inputs.pxkcd.nixosModules.default
+{
+  services.pxkcd = {
+    enable = true;
+    # Optional; these are the defaults:
+    device = "/dev/usb/lp0";
+    printerGroup = "lp";
+    interval = 3600;
+    extraArgs = [ "--paper-width" "58" ]; # optional layout arguments
+  };
+}
+```
+
+If your system flake already had the `pxkcd` input, update it first with
+`nix flake update pxkcd` from the system flake directory. Rebuild the system
+to start the service now and at boot. The service
+runs as a dynamic user in `printerGroup`; ensure that group can write to your
+printer device. It keeps progress in `/var/lib/pxkcd/last-issue`, independently
+of a watcher run as your user. Check it with `systemctl status pxkcd` or
+`journalctl -u pxkcd`. The service does not automatically restart after a
+failure; check the printer and state file before manually starting it again.
+Reboots and NixOS rebuilds can also start or restart the service, so check for
+partial jobs before doing either.
+
+### Manual watcher
+
 Run the watcher on a computer that stays on and has access to the printer:
 
 ```sh
@@ -78,7 +146,8 @@ files track progress independently and can print the same issue sequentially.
 
 ## Development
 
-Install tools with `python -m pip install -e '.[dev]'` or enter `nix-shell`.
+Install tools with `python -m pip install -e '.[dev]'`, enter `nix develop path:.`,
+or use `nix-shell` without flakes.
 
 ```sh
 make check   # lint, format check, type check and tests
