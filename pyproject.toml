@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pxkcd"
-version = "0.1.0"
+version = "0.1.1"
 description = "Print xkcd comics on an ESC/POS thermal printer"
 requires-python = ">=3.10"
 dependencies = ["Pillow>=10.1", "qrcode>=7.4"]
