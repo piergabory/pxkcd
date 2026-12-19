@@ -1,3 +1,4 @@
+import fcntl
 import io
 import json
 import os
@@ -108,6 +109,18 @@ class RenderingTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 pxkcd.print_bitmap(Image.new("1", (512, 10)), path)
             self.assertFalse(os.path.exists(path))
+
+    def test_busy_printer_is_not_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "receipt")
+            with open(path, "wb") as device:
+                fcntl.flock(device, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(OSError, "busy"):
+                    pxkcd.print_bitmap(Image.new("1", (512, 10)), path)
+            with open(path, "rb") as device:
+                self.assertEqual(device.read(), b"")
+            pxkcd.print_bitmap(Image.new("1", (512, 10)), path)
+            self.assertGreater(os.path.getsize(path), 0)
 
     def test_write_all_handles_short_writes(self):
         class ShortWriter:
@@ -225,6 +238,202 @@ class MainTests(unittest.TestCase):
         ):
             pxkcd.main(["--min-scale", "2", "--max-scale", "1"])
         self.assertEqual(result.exception.code, 2)
+
+
+class WatchTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.state = os.path.join(self.directory.name, "progress")
+        self.options = [
+            "--watch",
+            "--state-file",
+            self.state,
+            "--interval",
+            "1",
+        ]
+        self.image = Image.new("RGB", (10, 10), "white")
+
+    def comic(self, number):
+        return pxkcd.Comic(number, image_url="https://example.com/image.png")
+
+    def test_initial_baseline_and_no_duplicate(self):
+        with (
+            patch.object(pxkcd, "fetch_comic", return_value=self.comic(10)),
+            patch.object(pxkcd, "send_receipt") as printer,
+            patch.object(
+                pxkcd.time, "sleep", side_effect=[None, KeyboardInterrupt]
+            ),
+        ):
+            self.assertEqual(pxkcd.main(self.options), 0)
+        printer.assert_not_called()
+        with open(self.state) as state:
+            self.assertEqual(state.read(), "10\n")
+
+    def test_catches_up_in_order_and_reuses_latest_metadata(self):
+        with open(self.state, "w") as state:
+            state.write("10\n")
+        with (
+            patch.object(
+                pxkcd,
+                "fetch_comic",
+                side_effect=[self.comic(13), self.comic(11), self.comic(12)],
+            ) as fetch,
+            patch.object(pxkcd, "load_image", return_value=self.image),
+            patch.object(pxkcd, "send_receipt") as printer,
+            patch.object(pxkcd.time, "sleep", side_effect=KeyboardInterrupt),
+        ):
+            self.assertEqual(pxkcd.main(self.options), 0)
+        self.assertEqual(
+            [call.args[0] for call in fetch.call_args_list], [None, 11, 12]
+        )
+        self.assertEqual(
+            [call.args[0].number for call in printer.call_args_list],
+            [11, 12, 13],
+        )
+        with open(self.state) as state:
+            self.assertEqual(state.read(), "13\n")
+
+    def test_metadata_failure_retries_without_printing_a_homepage_qr(self):
+        with (
+            patch.object(
+                pxkcd,
+                "fetch_comic",
+                side_effect=[OSError("offline"), self.comic(10)],
+            ),
+            patch.object(pxkcd, "send_receipt") as printer,
+            patch.object(
+                pxkcd.time, "sleep", side_effect=[None, KeyboardInterrupt]
+            ),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(pxkcd.main(self.options), 0)
+        printer.assert_not_called()
+        with open(self.state) as state:
+            self.assertEqual(state.read(), "10\n")
+
+    def test_printer_failure_stops_without_advancing(self):
+        with open(self.state, "w") as state:
+            state.write("10\n")
+        with (
+            patch.object(pxkcd, "fetch_comic", return_value=self.comic(11)),
+            patch.object(pxkcd, "load_image", return_value=self.image),
+            patch.object(
+                pxkcd, "send_receipt", side_effect=OSError("printer")
+            ) as printer,
+            patch.object(pxkcd.time, "sleep") as sleep,
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(pxkcd.main(self.options), 1)
+        printer.assert_called_once()
+        sleep.assert_not_called()
+        with open(self.state) as state:
+            self.assertEqual(state.read(), "10\n")
+
+    def test_intermediate_metadata_failure_preserves_completed_progress(self):
+        with open(self.state, "w") as state:
+            state.write("10\n")
+        with (
+            patch.object(
+                pxkcd,
+                "fetch_comic",
+                side_effect=[
+                    self.comic(13),
+                    self.comic(11),
+                    OSError("offline"),
+                    self.comic(13),
+                    self.comic(12),
+                ],
+            ),
+            patch.object(pxkcd, "load_image", return_value=self.image),
+            patch.object(pxkcd, "send_receipt") as printer,
+            patch.object(
+                pxkcd.time, "sleep", side_effect=[None, KeyboardInterrupt]
+            ),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(pxkcd.main(self.options), 0)
+        self.assertEqual(
+            [call.args[0].number for call in printer.call_args_list],
+            [11, 12, 13],
+        )
+        with open(self.state) as state:
+            self.assertEqual(state.read(), "13\n")
+
+    def test_watch_uses_issue_specific_qr_for_bad_image(self):
+        with open(self.state, "w") as state:
+            state.write("10\n")
+        with (
+            patch.object(pxkcd, "fetch_comic", return_value=self.comic(11)),
+            patch.object(
+                pxkcd, "load_image", side_effect=OSError("bad image")
+            ),
+            patch.object(pxkcd, "qr_image", return_value=self.image) as qr,
+            patch.object(pxkcd, "send_receipt") as printer,
+            patch.object(pxkcd.time, "sleep", side_effect=KeyboardInterrupt),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(pxkcd.main(self.options), 0)
+        qr.assert_called_once_with("https://xkcd.com/11/", 512, 180)
+        self.assertTrue(printer.call_args.args[4])
+
+    def test_progress_write_failure_stops_without_retrying_print(self):
+        with open(self.state, "w") as state:
+            state.write("10\n")
+        with (
+            patch.object(pxkcd, "fetch_comic", return_value=self.comic(11)),
+            patch.object(pxkcd, "load_image", return_value=self.image),
+            patch.object(pxkcd, "send_receipt") as printer,
+            patch.object(pxkcd, "write_progress", side_effect=OSError("disk")),
+            patch.object(pxkcd.time, "sleep") as sleep,
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(pxkcd.main(self.options), 1)
+        printer.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_skips_missing_404(self):
+        with open(self.state, "w") as state:
+            state.write("403\n")
+        with (
+            patch.object(
+                pxkcd, "fetch_comic", return_value=self.comic(405)
+            ) as fetch,
+            patch.object(pxkcd, "load_image", return_value=self.image),
+            patch.object(pxkcd, "send_receipt") as printer,
+            patch.object(pxkcd.time, "sleep", side_effect=KeyboardInterrupt),
+        ):
+            self.assertEqual(pxkcd.main(self.options), 0)
+        fetch.assert_called_once_with(None)
+        self.assertEqual(printer.call_args.args[0].number, 405)
+
+    def test_invalid_state_and_concurrent_watcher_fail_safely(self):
+        with open(self.state, "w") as state:
+            state.write("invalid")
+        with (
+            redirect_stderr(io.StringIO()),
+            patch.object(pxkcd, "fetch_comic") as fetch,
+        ):
+            self.assertEqual(pxkcd.main(self.options), 1)
+        fetch.assert_not_called()
+        with (
+            pxkcd.watch_lock(pxkcd.Path(self.state)),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(pxkcd.main(self.options), 1)
+
+    def test_watch_option_validation(self):
+        for options in (
+            ["--watch", "10"],
+            ["--watch", "-n", "10"],
+            ["--interval", "1"],
+            ["--state-file", self.state],
+            ["--watch", "--interval", "0"],
+        ):
+            with self.subTest(options=options), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as result:
+                    pxkcd.main(options)
+                self.assertEqual(result.exception.code, 2)
 
 
 if __name__ == "__main__":

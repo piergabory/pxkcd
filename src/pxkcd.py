@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import io
 import json
 import math
 import os
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.request
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import BinaryIO
 
 import qrcode
@@ -155,6 +161,22 @@ def parser() -> argparse.ArgumentParser:
     add_paper_options(result)
     add_device_options(result)
     add_layout_options(result)
+    result.add_argument(
+        "--watch", action="store_true", help="print new comics as they appear"
+    )
+    result.add_argument(
+        "--interval",
+        type=positive_float,
+        metavar="SECONDS",
+        default=None,
+        help="watch polling interval in seconds (default: 3600)",
+    )
+    result.add_argument(
+        "--state-file",
+        type=Path,
+        default=None,
+        help="watch progress file (default: $XDG_STATE_HOME/pxkcd/last-issue)",
+    )
     return result
 
 
@@ -429,6 +451,10 @@ def print_bitmap(bitmap: Image.Image, device_path: str) -> None:
     # Do not create or truncate a file if the device path is wrong.
     fd = os.open(device_path, os.O_WRONLY)
     with os.fdopen(fd, "wb", buffering=0) as device:
+        try:
+            fcntl.flock(device.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise OSError(f"printer {device_path} is busy") from exc
         write_all(device, b"\x1b\x40\x1b\x61\x01")
         for top in range(0, bitmap.height, 128):
             part = bitmap.crop((0, top, width, min(top + 128, bitmap.height)))
@@ -439,6 +465,10 @@ def print_bitmap(bitmap: Image.Image, device_path: str) -> None:
 
 class PreparationError(Exception):
     """The comic or its QR fallback cannot be prepared for printing."""
+
+
+class PrinterError(Exception):
+    """A print job failed and must not be retried automatically."""
 
 
 IMAGE_ERRORS = (
@@ -455,6 +485,12 @@ IMAGE_ERRORS = (
 def parse_options(argv: list[str] | None) -> tuple[argparse.Namespace, int]:
     argument_parser = parser()
     args = argument_parser.parse_args(argv)
+    if args.watch and (args.issue is not None or args.number is not None):
+        argument_parser.error("--watch cannot be combined with a comic number")
+    if not args.watch and (
+        args.interval is not None or args.state_file is not None
+    ):
+        argument_parser.error("--interval and --state-file require --watch")
     if args.min_scale is not None and args.min_scale > args.max_scale:
         argument_parser.error("--min-scale cannot exceed --max-scale")
     try:
@@ -485,12 +521,15 @@ def fallback_image(
 
 
 def prepare_content(
-    args: argparse.Namespace, width: int
+    args: argparse.Namespace, width: int, comic: Comic | None = None
 ) -> tuple[Comic, Image.Image, bool]:
     number = args.number if args.number is not None else args.issue
-    comic = Comic(number)
+    supplied = comic is not None
+    if comic is None:
+        comic = Comic(number)
     try:
-        comic = fetch_comic(number)
+        if not supplied:
+            comic = fetch_comic(number)
         image = load_image(comic.image_url)
         image, scale, rotated = fit_image(
             image, width, args.max_scale, args.min_scale
@@ -526,8 +565,123 @@ def send_receipt(
     print_bitmap(bitmap, args.device)
 
 
+def default_state_file() -> Path:
+    state_home = os.environ.get("XDG_STATE_HOME")
+    base = Path(state_home) if state_home else Path.home() / ".local" / "state"
+    return base / "pxkcd" / "last-issue"
+
+
+@contextmanager
+def watch_lock(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise OSError(
+                f"another watcher holds the lock for {path}"
+            ) from exc
+        yield
+
+
+def read_progress(path: Path) -> int | None:
+    try:
+        value = path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return None
+    try:
+        number = int(value)
+        if number <= 0:
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError(f"invalid watch progress in {path}") from exc
+    return number
+
+
+def write_progress(path: Path, number: int) -> None:
+    # Replace atomically, so interruption cannot leave a partial progress file.
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="ascii", dir=path.parent, delete=False
+        ) as file:
+            name = file.name
+            file.write(f"{number}\n")
+        os.replace(name, path)
+    finally:
+        if name is not None and os.path.exists(name):
+            os.unlink(name)
+
+
+def fetch_for_watch(number: int | None) -> Comic | None:
+    try:
+        return fetch_comic(number)
+    except IMAGE_ERRORS as exc:
+        print(f"pxkcd: watch check failed: {exc}", file=sys.stderr)
+        return None
+
+
+def print_watched_comic(
+    comic: Comic, args: argparse.Namespace, width: int, path: Path
+) -> None:
+    comic, image, fallback = prepare_content(args, width, comic)
+    try:
+        send_receipt(comic, image, args, width, fallback)
+    except (OSError, ValueError) as exc:
+        raise PrinterError(str(exc)) from exc
+    assert comic.number is not None
+    write_progress(path, comic.number)
+
+
+def check_for_new_comics(
+    args: argparse.Namespace, width: int, path: Path, progress: int | None
+) -> int | None:
+    latest = fetch_for_watch(None)
+    if latest is None:
+        return progress
+    assert latest.number is not None
+    if progress is None:
+        write_progress(path, latest.number)
+        if args.verbose:
+            print(f"Watching after xkcd #{latest.number}", file=sys.stderr)
+        return latest.number
+    while progress < latest.number:
+        number = progress + 1
+        # xkcd #404 is intentionally absent.
+        if number == 404:
+            progress = number
+            continue
+        comic = latest if number == latest.number else fetch_for_watch(number)
+        if comic is None:
+            break
+        print_watched_comic(comic, args, width, path)
+        progress = number
+    return progress
+
+
+def watch(args: argparse.Namespace, width: int) -> int:
+    path = args.state_file or default_state_file()
+    interval = args.interval if args.interval is not None else 3600
+    try:
+        with watch_lock(path):
+            progress = read_progress(path)
+            while True:
+                progress = check_for_new_comics(args, width, path, progress)
+                time.sleep(interval)
+    except KeyboardInterrupt:
+        return 0
+    except PrinterError as exc:
+        print(f"pxkcd: printing failed: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, UnicodeError, PreparationError) as exc:
+        print(f"pxkcd: watch stopped: {exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args, width = parse_options(argv)
+    if args.watch:
+        return watch(args, width)
     try:
         comic, image, fallback = prepare_content(args, width)
     except PreparationError as exc:

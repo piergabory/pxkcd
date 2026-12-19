@@ -42,6 +42,39 @@ default). Use `--dpi`, `--printable-dots` or `--device` to override these.
 Unprintable comics use a labeled QR code linking to the issue, or the xkcd home
 page if latest-issue metadata is unavailable. With `--no-text`, they return an
 error instead. Printer failures are errors and partial jobs are not retried.
+Each `pxkcd` job takes a nonblocking advisory lock on the printer device before
+writing; a concurrent job using the same device fails without sending data.
+Other software must honor the same lock, and different device nodes for the same
+physical printer are not coordinated.
+
+## Automatically print new comics
+
+Run the watcher on a computer that stays on and has access to the printer:
+
+```sh
+pxkcd --watch --verbose
+pxkcd --watch --interval 1800 --device /dev/usb/lp0
+```
+
+On its first successful check, the watcher records the latest issue without
+printing it; later issues are printed in order, including those published while
+the watcher was stopped. It checks every hour by default. Keep the command
+running, or configure your service manager to start it on login or boot. Stop
+it with Ctrl+C. Usual printer and layout options apply in watch mode, but a
+specific issue number cannot be selected.
+
+Progress is stored in `$XDG_STATE_HOME/pxkcd/last-issue`, or
+`~/.local/state/pxkcd/last-issue` when `XDG_STATE_HOME` is unset. Use
+`--state-file PATH` for a different watcher or printer. Only one watcher can
+use a given state file at a time. A network or metadata failure is retried at
+the next check; an unprintable image uses the usual QR fallback. A printer or
+state-file error stops the watcher. Progress is saved after each successful
+print; if printing or saving progress fails, or the process is interrupted
+between printing and saving, check the printer and state file before restarting
+to avoid printing a partial or duplicate job. An automatically restarted service
+should not blindly restart after such failures.
+Use the same state file for watchers targeting the same printer: separate state
+files track progress independently and can print the same issue sequentially.
 
 ## Development
 
