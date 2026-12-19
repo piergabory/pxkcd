@@ -22,11 +22,13 @@ pxkcd                     # print the latest comic
 pxkcd 3337                # print a specific comic
 pxkcd --paper-width 58    # use 58 mm paper
 pxkcd --upright           # print without rotating 180 degrees
+pxkcd --no-cut            # disable automatic paper cutting
 pxkcd --help              # see all options
 ```
 
-Defaults: 80 mm paper, 180 dpi, and `/dev/usb/lp0`. Use `--device` to select
-another printer. Comics that cannot be printed are replaced with a QR code.
+Defaults: 80 mm paper, 180 dpi, `/dev/usb/lp0`, and a full cut after each
+comic. Use `--device` to select another printer, or `--no-cut` if it does not
+support cutting. Comics that cannot be printed are replaced with a QR code.
 
 ## Automatically print new comics
 

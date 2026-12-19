@@ -126,6 +126,12 @@ def add_device_options(result: argparse.ArgumentParser) -> None:
         default="/dev/usb/lp0",
         help="ESC/POS device (default: /dev/usb/lp0)",
     )
+    result.add_argument(
+        "--cut",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="cut paper after each comic (default: enabled)",
+    )
 
 
 def add_layout_options(result: argparse.ArgumentParser) -> None:
@@ -392,13 +398,12 @@ def draw_caption(
 def receipt_canvas(
     image: Image.Image, width: int, dpi: int, lines: list[CaptionLine]
 ) -> tuple[Image.Image, int]:
-    padding = round(15 * dpi / 25.4)
     gap = max(4, round(2.8 * dpi / 25.4))
     bottom = max(4, round(3.4 * dpi / 25.4))
-    footer_y = padding + image.height + (gap if lines else 0)
+    footer_y = image.height + (gap if lines else 0)
     height = footer_y + sum(line[2] for line in lines) + bottom
     receipt = Image.new("RGB", (width, height), "white")
-    receipt.paste(image, ((width - image.width) // 2, padding))
+    receipt.paste(image, ((width - image.width) // 2, 0))
     return receipt, footer_y
 
 
@@ -444,7 +449,9 @@ def raster_header(row_bytes: int, height: int) -> bytes:
     )
 
 
-def print_bitmap(bitmap: Image.Image, device_path: str) -> None:
+def print_bitmap(
+    bitmap: Image.Image, device_path: str, *, cut: bool = True
+) -> None:
     width = bitmap.width
     if width % 8 or bitmap.mode != "1":
         raise ValueError("printer bitmap must be 1-bit and byte-aligned")
@@ -461,6 +468,8 @@ def print_bitmap(bitmap: Image.Image, device_path: str) -> None:
             write_all(device, raster_header(width // 8, part.height))
             write_all(device, part.tobytes())
         write_all(device, b"\n\n\n\n\n")
+        if cut:
+            write_all(device, b"\x1d\x56\x00")
 
 
 class PreparationError(Exception):
@@ -562,7 +571,7 @@ def send_receipt(
             f"to {args.device}{suffix}",
             file=sys.stderr,
         )
-    print_bitmap(bitmap, args.device)
+    print_bitmap(bitmap, args.device, cut=args.cut)
 
 
 def default_state_file() -> Path:

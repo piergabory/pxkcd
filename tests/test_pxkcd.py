@@ -82,9 +82,12 @@ class RenderingTests(unittest.TestCase):
         upright = normal.transpose(Image.Transpose.ROTATE_180)
         difference = ImageChops.difference(upright, rotated)
         self.assertIsNone(difference.getbbox())
-        self.assertEqual(normal.size, (512, 106 + 80 + 24))
+        self.assertEqual(normal.size, (512, 80 + 24))
+        self.assertEqual(normal.getpixel((256, 0)), 255)
+        self.assertEqual(rotated.getpixel((256, rotated.height - 1)), 255)
         with_text = pxkcd.render_receipt(image, comic, 512, 180, False, True)
         self.assertGreater(with_text.height, normal.height)
+        self.assertEqual(with_text.getpixel((256, 0)), 255)
 
     def test_escpos_output_has_raster_chunks(self):
         bitmap = Image.new("1", (512, 130), 1)
@@ -101,7 +104,24 @@ class RenderingTests(unittest.TestCase):
         self.assertEqual(
             result[offset : offset + 8], b"\x1dv0\x00\x40\x00\x02\x00"
         )
-        self.assertTrue(result.endswith(b"\n" * 5))
+        self.assertTrue(result.endswith(b"\n" * 5 + b"\x1d\x56\x00"))
+
+    def test_escpos_output_without_cut(self):
+        bitmap = Image.new("1", (512, 10), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "receipt")
+            with open(path, "wb"):
+                pass
+            pxkcd.print_bitmap(bitmap, path, cut=False)
+            with open(path, "rb") as file:
+                result = file.read()
+        expected = (
+            b"\x1b\x40\x1b\x61\x01"
+            + pxkcd.raster_header(64, 10)
+            + bitmap.tobytes()
+            + b"\n" * 5
+        )
+        self.assertEqual(result, expected)
 
     def test_missing_printer_path_is_not_created(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -173,6 +193,18 @@ class MainTests(unittest.TestCase):
         qr.assert_not_called()
         self.assertEqual(printer.call_count, 1)
         self.assertEqual(printer.call_args.args[1], "/dev/usb/lp0")
+        self.assertTrue(printer.call_args.kwargs["cut"])
+
+    def test_cut_option_can_be_disabled_and_enabled(self):
+        for options, expected in ((["--no-cut"], False), (["--cut"], True)):
+            with (
+                self.subTest(options=options),
+                patch.object(pxkcd, "fetch_comic", return_value=self.comic),
+                patch.object(pxkcd, "load_image", return_value=self.image),
+                patch.object(pxkcd, "print_bitmap") as printer,
+            ):
+                self.assertEqual(pxkcd.main(options), 0)
+                self.assertEqual(printer.call_args.kwargs["cut"], expected)
 
     def test_minimum_scale_uses_qr(self):
         large_image = Image.new("RGB", (1024, 1024))
@@ -256,6 +288,31 @@ class WatchTests(unittest.TestCase):
 
     def comic(self, number):
         return pxkcd.Comic(number, image_url="https://example.com/image.png")
+
+    def test_cut_setting_applies_to_each_watched_comic(self):
+        for cut_option, expected in (("--cut", True), ("--no-cut", False)):
+            with self.subTest(cut_option=cut_option):
+                with open(self.state, "w") as state:
+                    state.write("10\n")
+                with (
+                    patch.object(
+                        pxkcd,
+                        "fetch_comic",
+                        side_effect=[self.comic(12), self.comic(11)],
+                    ),
+                    patch.object(pxkcd, "load_image", return_value=self.image),
+                    patch.object(pxkcd, "print_bitmap") as printer,
+                    patch.object(
+                        pxkcd.time, "sleep", side_effect=KeyboardInterrupt
+                    ),
+                ):
+                    result = pxkcd.main([*self.options, cut_option])
+                    self.assertEqual(result, 0)
+                self.assertEqual(printer.call_count, 2)
+                self.assertEqual(
+                    [call.kwargs["cut"] for call in printer.call_args_list],
+                    [expected, expected],
+                )
 
     def test_initial_baseline_and_no_duplicate(self):
         with (
